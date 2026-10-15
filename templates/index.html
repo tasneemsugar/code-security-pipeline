@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Tiny Shop — Demo{% endblock %}
+{% block content %}
+<h2>Welcome to Tiny Shop</h2>
+<p>A small Flask application for trying source, dependency, container, secrets, and passive web scans.</p>
+<h3>Products</h3>
+<div class="products">
+{% for p in products %}
+  <article><h4>{{ p.name }}</h4><p>{{ p.description }}</p><strong>${{ "%.2f"|format(p.price) }}</strong></article>
+{% endfor %}
+</div>
+<h3>Search products</h3>
+<form action="/search" method="get"><label for="q">Product name</label><input id="q" name="q" type="search"><button>Search</button></form>
+<h3>Leave demo feedback</h3>
+<form action="/feedback" method="post"><label for="message">Message</label><textarea id="message" name="message" rows="3"></textarea><button>Submit</button></form>
+{% endblock %}

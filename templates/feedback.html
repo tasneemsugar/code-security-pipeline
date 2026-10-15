@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}Feedback — Tiny Shop{% endblock %}
+{% block content %}
+<h2>Feedback</h2>
+{% if submitted %}<p>Thanks — your demo message was received but not stored.</p>{% else %}<p>No message was provided.</p>{% endif %}
+<a href="/">Back home</a>
+{% endblock %}

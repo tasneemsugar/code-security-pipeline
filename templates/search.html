@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Search — Tiny Shop{% endblock %}
+{% block content %}
+<h2>Search results</h2>
+<p>Query: {{ query }}</p>
+{% if products %}
+<ul>{% for p in products %}<li>{{ p.name }} — ${{ "%.2f"|format(p.price) }}</li>{% endfor %}</ul>
+{% else %}<p>No matching products.</p>{% endif %}
+<a href="/">Back home</a>
+{% endblock %}
