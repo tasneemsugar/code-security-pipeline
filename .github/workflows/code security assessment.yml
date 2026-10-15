@@ -187,7 +187,9 @@ jobs:
         if: steps.dockerfile.outputs.found == 'true'
         run: |
           set +e
-          checkov --framework docker_image --docker-image local/security-assessment:ci             --output json --output-file-path console,checkov-image-report.json
+          checkov --framework sca_image \
+            --docker-image local/security-assessment:ci \
+            --output json --output-file-path console,checkov-image-report.json
           code=$?
           set -e
           # Fail the job when Checkov reports policy findings or a scan error.
@@ -242,6 +244,8 @@ jobs:
         shell: bash
         run: |
           mapfile -t files < compose-files.txt
+          # Keep image-pull progress out of the downloadable findings report.
+          docker pull composelint/compose-lint:0.28.0
           set +e
           docker run --rm \
             -v "$PWD:/src" \
@@ -584,15 +588,48 @@ jobs:
           # ---- Docker Compose lint ----
           out.append("## Docker Compose security (compose-lint)\n")
           compose_report = R / "compose-lint-report" / "compose-lint-report.txt"
-          if compose_report.exists():
-              compose_text = compose_report.read_text(errors="replace").strip()
-              if compose_text:
-                  out.append("See the **compose-lint-report** artifact for full findings.\n")
-                  out.append("```text\n" + compose_text[:12000] + "\n```\n")
-              else:
-                  out.append("_The Compose lint report was empty._\n")
+          if not compose_report.exists():
+              out.append("_No Compose lint report found. The scan may have been skipped or failed before producing a report._\n")
           else:
-              out.append("_No Compose lint report found._\n")
+              compose_text = compose_report.read_text(errors="replace")
+              if "No Docker Compose files found" in compose_text:
+                  out.append("No Docker Compose files were found; this check was skipped.\n")
+              else:
+                  # Convert compose-lint's text output into a concise, user-friendly table.
+                  findings = []
+                  current_file = ""
+                  current_service = ""
+                  for line in compose_text.splitlines():
+                      stripped = line.strip()
+                      if stripped.startswith("./") and stripped.endswith((".yaml", ".yml")):
+                          current_file = stripped
+                      service_match = re.search(r"service:\s+(.+?)\s+\(line\s+(\d+)\)", stripped)
+                      if service_match:
+                          current_service = service_match.group(1)
+                      finding_match = re.match(r"^\s*(\d+)\s+(CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL)\s+(CL-\d+)\s+(.+?)\s*$", line, re.IGNORECASE)
+                      if finding_match:
+                          line_no, severity, rule_id, message = finding_match.groups()
+                          findings.append((severity.upper(), rule_id, current_file or "Compose file", current_service or "-", line_no, message))
+                  if findings:
+                      severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4, "INFORMATIONAL": 4}
+                      findings.sort(key=lambda x: (severity_order.get(x[0], 9), x[2], int(x[4])))
+                      counts = {}
+                      for item in findings:
+                          counts[item[0]] = counts.get(item[0], 0) + 1
+                      summary_counts = ", ".join(f"{sev}: {counts[sev]}" for sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", "INFORMATIONAL") if counts.get(sev))
+                      out.append(f"**Findings:** {len(findings)} — {summary_counts}\n")
+                      out.append("| Severity | Rule | File | Service | Line | Finding |")
+                      out.append("|---|---|---|---|---:|---|")
+                      for severity, rule_id, filename, service, line_no, message in findings[:MAX_ROWS]:
+                          out.append(f"| {severity} | `{esc(rule_id)}` | `{esc(filename)}` | `{esc(service)}` | {line_no} | {esc(message)} |")
+                      if len(findings) > MAX_ROWS:
+                          out.append(f"\n_{len(findings) - MAX_ROWS} more findings omitted. See the compose-lint-report artifact for remediation details._")
+                      out.append("\n")
+                      out.append("See the **compose-lint-report** artifact for full remediation guidance and references.\n")
+                  elif "No findings" in compose_text or "0 findings" in compose_text or "no issues" in compose_text.lower():
+                      out.append("No Compose security findings were reported.\n")
+                  else:
+                      out.append("The scanner output did not contain any parsable findings. Review the **compose-lint-report** artifact or job logs.\n")
 
           # ---- ZAP ----
           out.append("## ZAP\n")
