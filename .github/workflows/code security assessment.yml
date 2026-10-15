@@ -183,7 +183,7 @@ jobs:
         if: steps.dockerfile.outputs.found == 'true'
         run: |
           set +e
-          checkov --framework dockerfile -f Dockerfile \\
+          checkov --framework dockerfile -f Dockerfile \
             --output json --output-file-path console,checkov-dockerfile-report.json
           code=$?
           set -e
