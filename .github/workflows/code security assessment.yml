@@ -1,0 +1,654 @@
+name: Code Security Scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Optional website URL to scan (overrides DAST_TARGET_URL)"
+        required: false
+        type: string
+
+
+# Only cancel superseded PR runs; every push to main is scanned to completion.
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------
+  # 1. SAST: Semgrep
+  # Reports every finding, blocks only on ERROR-severity results.
+  # ---------------------------------------------------------------
+  sast-semgrep:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    container:
+      image: semgrep/semgrep:latest # TODO: pin to a version tag or digest
+    env:
+      SEMGREP_SEND_METRICS: "off"
+      SEMGREP_ENABLE_VERSION_CHECK: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # needed for PR baseline diffing
+
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Semgrep scan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          BASELINE=""
+          if [ -n "$BASE_SHA" ]; then
+            BASELINE="--baseline-commit $BASE_SHA"
+          fi
+          semgrep scan \
+            --config p/ci \
+            --config p/security-audit \
+            --config p/owasp-top-ten \
+            --timeout 20 --timeout-threshold 3 \
+            --max-target-bytes 1000000 \
+            --sarif --output semgrep.sarif \
+            $BASELINE
+
+      - name: Gate on ERROR-severity findings
+        run: |
+          python3 - <<'PY'
+          import json, sys, collections
+          BLOCK_ON = {"error"}  # add "warning" to block on warnings too
+          data = json.load(open("semgrep.sarif"))
+          by_level, blockers = collections.Counter(), 0
+          for run in data["runs"]:
+              rules = run["tool"]["driver"].get("rules", [])
+              by_id = {r["id"]: r for r in rules}
+              for res in run.get("results", []):
+                  idx = res.get("ruleIndex")
+                  rule = rules[idx] if isinstance(idx, int) and idx < len(rules) else by_id.get(res.get("ruleId"), {})
+                  level = res.get("level") or rule.get("defaultConfiguration", {}).get("level") or "none"
+                  by_level[level] += 1
+                  loc = res["locations"][0]["physicalLocation"]
+                  print(f'  [{level}] {res["ruleId"]} @ {loc["artifactLocation"]["uri"]}:{loc["region"]["startLine"]}')
+                  if level in BLOCK_ON:
+                      blockers += 1
+          print(f"Findings by level: {dict(by_level) or 'none'}")
+          print(f"{blockers} blocking finding(s)")
+          sys.exit(1 if blockers else 0)
+          PY
+
+      - name: Upload Semgrep report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: semgrep.sarif
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------
+  # 2. SCA + IaC config: Trivy
+  # One scan produces the full report; the gate step filters it.
+  # ---------------------------------------------------------------
+  sca-trivy:
+    name: SCA (Trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trivy scan (full report, never fails)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scanners: vuln,config
+          severity: CRITICAL,HIGH,MEDIUM
+          skip-dirs: node_modules,vendor,test,tests,fixtures
+          format: json
+          output: trivy-report.json
+          exit-code: "0"
+
+      - name: Upload Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Gate (fixable CRITICAL/HIGH vulns, CRITICAL/HIGH misconfigs)
+        run: |
+          jq -r '
+            .Results[]? | .Target as $t | (
+              ( (.Vulnerabilities // [])[]
+                | select((.Severity=="CRITICAL" or .Severity=="HIGH")
+                         and ((.FixedVersion // "") != ""))
+                | "\(.Severity)\t\(.VulnerabilityID)\t\(.PkgName)@\(.InstalledVersion) -> \(.FixedVersion)\t\($t)" ),
+              ( (.Misconfigurations // [])[]
+                | select((.Severity=="CRITICAL" or .Severity=="HIGH")
+                         and .Status=="FAIL")
+                | "\(.Severity)\t\(.ID)\t\(.Title)\t\($t)" )
+            )' trivy-report.json > blocking.txt
+
+          if [ -s blocking.txt ]; then
+            column -t -s "$(printf '\t')" blocking.txt
+            echo "::error::$(wc -l < blocking.txt) blocking Trivy finding(s)"
+            exit 1
+          fi
+          echo "No blocking Trivy findings."
+
+  # ---------------------------------------------------------------
+  # 3. Container image security: Checkov
+  # Builds the project's Dockerfile, then scans the resulting local image.
+  # If no Dockerfile exists, the job succeeds with an explicit skip message.
+  # ---------------------------------------------------------------
+  checkov-image:
+    name: Container image scan (Checkov)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for Dockerfile
+        id: dockerfile
+        run: |
+          if [ -f Dockerfile ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No root Dockerfile found; skipping container image scan."
+          fi
+
+      - name: Build local image
+        if: steps.dockerfile.outputs.found == 'true'
+        run: docker build -t local/security-assessment:ci .
+
+      - name: Set up Python
+        if: steps.dockerfile.outputs.found == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Checkov
+        if: steps.dockerfile.outputs.found == 'true'
+        run: pip install checkov
+
+      - name: Scan built Docker image with Checkov
+        if: steps.dockerfile.outputs.found == 'true'
+        run: |
+          set +e
+          checkov --framework docker_image --docker-image local/security-assessment:ci             --output json --output-file-path console,checkov-image-report.json
+          code=$?
+          set -e
+          # Fail the job when Checkov reports policy findings or a scan error.
+          if [ "$code" -ne 0 ]; then
+            echo "::error::Checkov reported policy findings or failed (exit code $code)"
+            exit "$code"
+          fi
+
+      - name: Upload Checkov image report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-image-report
+          path: checkov-image-report.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+
+  # ---------------------------------------------------------------
+  # Docker Compose security: compose-lint
+  # Checks Compose runtime configuration separately from Dockerfile/image scans.
+  # Projects without Compose files are explicitly skipped.
+  # ---------------------------------------------------------------
+  compose-lint:
+    name: Docker Compose security (compose-lint)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find Compose files
+        id: compose-files
+        shell: bash
+        run: |
+          mapfile -t files < <(find . \
+            -type d \( -name .git -o -name node_modules -o -name vendor \) -prune -o \
+            -type f \( -name 'compose.yml' -o -name 'compose.yaml' \
+              -o -name 'compose.override.yml' -o -name 'compose.override.yaml' \
+              -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \
+              -o -name 'docker-compose.override.yml' -o -name 'docker-compose.override.yaml' \) -print | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No Docker Compose files found; skipping Compose security scan." | tee compose-lint-report.txt
+          else
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            printf 'Compose files to scan:\n%s\n' "${files[@]}"
+            printf '%s\n' "${files[@]}" > compose-files.txt
+          fi
+
+      - name: Scan Compose configuration
+        if: steps.compose-files.outputs.found == 'true'
+        shell: bash
+        run: |
+          mapfile -t files < compose-files.txt
+          set +e
+          docker run --rm \
+            -v "$PWD:/src" \
+            -w /src \
+            composelint/compose-lint:0.28.0 \
+            --format text "${files[@]}" 2>&1 | tee compose-lint-report.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -eq 1 ]; then
+            echo "::error::compose-lint found Docker Compose security findings at or above its configured fail threshold."
+            exit 1
+          elif [ "$code" -ne 0 ]; then
+            echo "::error::compose-lint could not complete (exit code $code)."
+            exit "$code"
+          fi
+
+      - name: Upload Compose lint report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-lint-report
+          path: compose-lint-report.txt
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------
+  # 4. Secret detection: Gitleaks
+  # ---------------------------------------------------------------
+  secrets:
+    name: Secret detection (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: gitleaks/gitleaks-action@v2 # TODO: pin to a commit SHA
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+
+  # ---------------------------------------------------------------
+  # 4. DAST: OWASP ZAP baseline scan
+  # Scans a configured, reachable URL. The application does not need
+  # to use Docker or be built by this workflow.
+  # Configure repository variable DAST_TARGET_URL, or provide target_url
+  # when manually dispatching the workflow.
+  # ---------------------------------------------------------------
+  dast-zap:
+    name: DAST (ZAP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TARGET_URL: ${{ inputs.target_url || vars.DAST_TARGET_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate target URL
+        run: |
+          if [ -z "$TARGET_URL" ]; then
+            echo "::error::No DAST target configured. Set repository variable DAST_TARGET_URL or provide target_url when manually running the workflow."
+            exit 1
+          fi
+          case "$TARGET_URL" in
+            http://*|https://*) ;;
+            *)
+              echo "::error::TARGET_URL must start with http:// or https://"
+              exit 1
+              ;;
+          esac
+          echo "DAST target: $TARGET_URL"
+
+      - name: Check target is reachable
+        run: |
+          if ! curl --location --silent --show-error --fail --max-time 20 "$TARGET_URL" --output /dev/null; then
+            echo "::error::Target is not reachable from this GitHub-hosted runner: $TARGET_URL"
+            exit 1
+          fi
+
+      - name: ZAP baseline scan
+        run: |
+          mkdir -p zap-out
+          chmod 777 zap-out
+          CONF=""
+          if [ -f .zap/rules.tsv ]; then
+            cp .zap/rules.tsv zap-out/rules.tsv
+            CONF="-c rules.tsv"
+          fi
+          set +e
+          docker run --rm --network host \
+            -v "$PWD/zap-out:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t "$TARGET_URL" \
+              -r zap-report.html -J zap-report.json -w zap-report.md \
+              -I $CONF
+          code=$?
+          set -e
+          echo "ZAP exit code: $code"
+          # 0-2 mean the scan ran (with or without alerts); 3+ means ZAP itself failed
+          if [ "$code" -ge 3 ]; then
+            echo "::error::ZAP failed to run"
+            exit 1
+          fi
+
+      - name: Upload ZAP report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-report
+          path: zap-out/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Gate on ZAP alerts
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          MIN = 2  # Block Medium and High alerts; 3 = High only.
+          NAMES = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}
+          alerts = []
+          for report_name in ("zap-report.json",):
+              report_path = os.path.join("zap-out", report_name)
+              if not os.path.exists(report_path):
+                  continue
+              with open(report_path) as fh:
+                  data = json.load(fh)
+              for site in data.get("site", []):
+                  for alert in site.get("alerts", []):
+                      alert = dict(alert)
+                      alert["_report"] = report_name
+                      alerts.append(alert)
+          if not os.path.exists("zap-out/zap-report.json"):
+              print("::error::No ZAP report JSON was produced")
+              sys.exit(1)
+          alerts.sort(key=lambda a: -int(a.get("riskcode", 0)))
+          blockers = 0
+          for a in alerts:
+              rc = int(a.get("riskcode", 0))
+              uri = (a.get("instances") or [{}])[0].get("uri", "")
+              print(f'  [{NAMES.get(rc, "?")}] {a.get("name")} (x{a.get("count", "?")}) {uri} [{a.get("_report", "ZAP")}]')
+              if rc >= MIN:
+                  blockers += 1
+          print(f"{len(alerts)} baseline alert(s), {blockers} blocking (risk >= {NAMES.get(MIN, MIN)})")
+          sys.exit(1 if blockers else 0)
+          PY
+
+  # ---------------------------------------------------------------
+  # Security gate (make this the only required status check)
+  # ---------------------------------------------------------------
+  security-gate:
+    name: Security gate
+    if: always()
+    needs: [sast-semgrep, sca-trivy, checkov-image, compose-lint, secrets, dast-zap]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every scan succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS" | jq -e 'any(.[]; .result != "success")' > /dev/null; then
+            echo "::error::One or more security scans did not succeed."
+            exit 1
+          fi
+          echo "All security scans passed."
+
+  # ---------------------------------------------------------------
+  # Report: one Markdown summary of all scans, uploaded as an artifact
+  # and shown on the run summary page. Not part of the gate.
+  # ---------------------------------------------------------------
+  security-report:
+    name: Security report
+    if: always()
+    needs: [sast-semgrep, sca-trivy, checkov-image, compose-lint, secrets, dast-zap]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download scan reports
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: "*-report"
+          path: reports
+
+      - name: Build summary
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          R = pathlib.Path("reports")
+          needs = json.loads(os.environ["NEEDS"])
+          ICON = {"success": "✅", "failure": "❌", "cancelled": "⚪", "skipped": "⚪"}
+          LEVELS = ["error", "warning", "note", "none"]
+          SEVS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+          MAX_ROWS = 50
+
+          def esc(s):
+              return str(s).replace("|", "\\|").replace("\n", " ")
+
+          def load(p):
+              try:
+                  return json.loads(p.read_text())
+              except Exception:
+                  return None
+
+          def counts_line(counts, order):
+              parts = [f"{k.lower()}: {counts[k]}" for k in order if counts.get(k)]
+              return ", ".join(parts) or "none"
+
+          env = os.environ
+          run_url = f'{env["GITHUB_SERVER_URL"]}/{env["GITHUB_REPOSITORY"]}/actions/runs/{env["GITHUB_RUN_ID"]}'
+          ref = env.get("GITHUB_HEAD_REF") or env.get("GITHUB_REF_NAME", "")
+          all_ok = all(v["result"] == "success" for v in needs.values())
+
+          out = []
+          out.append("# Security scan report\n")
+          out.append(f'**Overall: {"✅ PASSED" if all_ok else "❌ FAILED"}**\n')
+          out.append(f'- Repository: {env["GITHUB_REPOSITORY"]}')
+          out.append(f"- Ref: `{ref}`")
+          out.append(f'- Commit: `{env["GITHUB_SHA"][:7]}`')
+          out.append(f'- Trigger: {env["GITHUB_EVENT_NAME"]}')
+          out.append(f"- Run: {run_url}\n")
+
+          names = {"sast-semgrep": "SAST (Semgrep)", "sca-trivy": "SCA (Trivy)", "checkov-image": "Container image scan (Checkov)", "compose-lint": "Docker Compose security (compose-lint)", "secrets": "Secret detection (Gitleaks)", "dast-zap": "DAST (ZAP baseline)"}
+          out.append("## Job results\n")
+          out.append("| Check | Result |")
+          out.append("|---|---|")
+          for key, label in names.items():
+              res = needs.get(key, {}).get("result", "unknown")
+              out.append(f"| {label} | {ICON.get(res, '❔')} {res} |")
+          out.append("")
+
+          # ---- Semgrep ----
+          out.append("## Semgrep\n")
+          sarif = load(R / "semgrep-report" / "semgrep.sarif")
+          if sarif is None:
+              out.append("_No Semgrep report found._\n")
+          else:
+              findings = []
+              for run in sarif.get("runs", []):
+                  rules = run["tool"]["driver"].get("rules", [])
+                  by_id = {r["id"]: r for r in rules}
+                  for res in run.get("results", []):
+                      idx = res.get("ruleIndex")
+                      rule = rules[idx] if isinstance(idx, int) and idx < len(rules) else by_id.get(res.get("ruleId"), {})
+                      level = res.get("level") or rule.get("defaultConfiguration", {}).get("level") or "none"
+                      loc = res["locations"][0]["physicalLocation"]
+                      findings.append((
+                          level,
+                          res.get("ruleId", "?"),
+                          loc["artifactLocation"]["uri"],
+                          loc.get("region", {}).get("startLine", "?"),
+                      ))
+              findings.sort(key=lambda f: LEVELS.index(f[0]) if f[0] in LEVELS else 99)
+              by_level = {}
+              for f in findings:
+                  by_level[f[0]] = by_level.get(f[0], 0) + 1
+              out.append(f"Findings: **{len(findings)}** ({counts_line(by_level, LEVELS)}). Blocking (error): **{by_level.get('error', 0)}**\n")
+              if findings:
+                  out.append("| Level | Rule | Location |")
+                  out.append("|---|---|---|")
+                  for level, rule_id, uri, line in findings[:MAX_ROWS]:
+                      out.append(f"| {level} | `{esc(rule_id.split('.')[-1])}` | `{esc(uri)}:{line}` |")
+                  if len(findings) > MAX_ROWS:
+                      out.append(f"\n_{len(findings) - MAX_ROWS} more not shown. See the semgrep-report artifact._")
+                  out.append("")
+
+          # ---- Trivy ----
+          out.append("## Trivy\n")
+          trivy = load(R / "trivy-report" / "trivy-report.json")
+          if trivy is None:
+              out.append("_No Trivy report found._\n")
+          else:
+              vulns, misconf = [], []
+              for res in trivy.get("Results") or []:
+                  target = res.get("Target", "")
+                  for v in res.get("Vulnerabilities") or []:
+                      vulns.append((v.get("Severity", "UNKNOWN"), v.get("VulnerabilityID", "?"),
+                                    f'{v.get("PkgName", "?")}@{v.get("InstalledVersion", "?")}',
+                                    v.get("FixedVersion") or "", target))
+                  for m in res.get("Misconfigurations") or []:
+                      if m.get("Status") == "FAIL":
+                          misconf.append((m.get("Severity", "UNKNOWN"), m.get("ID", "?"), m.get("Title", ""), target))
+              vc, mc = {}, {}
+              for v in vulns:
+                  vc[v[0]] = vc.get(v[0], 0) + 1
+              for m in misconf:
+                  mc[m[0]] = mc.get(m[0], 0) + 1
+              blocking_v = [v for v in vulns if v[0] in ("CRITICAL", "HIGH") and v[3]]
+              blocking_m = [m for m in misconf if m[0] in ("CRITICAL", "HIGH")]
+              out.append(f"- Vulnerabilities: **{len(vulns)}** ({counts_line(vc, SEVS)})")
+              out.append(f"- Misconfigurations: **{len(misconf)}** ({counts_line(mc, SEVS)})")
+              out.append(f"- Blocking (fixable CRITICAL/HIGH vulns, CRITICAL/HIGH misconfigs): **{len(blocking_v) + len(blocking_m)}**\n")
+              if vulns:
+                  out.append("### Vulnerabilities\n")
+                  out.append("| Severity | ID | Package | Fixed in | File |")
+                  out.append("|---|---|---|---|---|")
+                  vulns.sort(key=lambda v: SEVS.index(v[0]) if v[0] in SEVS else 99)
+                  for sev, vid, pkg, fixed, target in vulns[:MAX_ROWS]:
+                      out.append(f"| {sev} | {esc(vid)} | `{esc(pkg)}` | {esc(fixed) or '-'} | `{esc(target)}` |")
+                  if len(vulns) > MAX_ROWS:
+                      out.append(f"\n_{len(vulns) - MAX_ROWS} more not shown. See the trivy-report artifact._")
+                  out.append("")
+              if misconf:
+                  out.append("### Misconfigurations\n")
+                  out.append("| Severity | ID | Title | File |")
+                  out.append("|---|---|---|---|")
+                  misconf.sort(key=lambda m: SEVS.index(m[0]) if m[0] in SEVS else 99)
+                  for sev, mid, title, target in misconf[:MAX_ROWS]:
+                      out.append(f"| {sev} | {esc(mid)} | {esc(title)} | `{esc(target)}` |")
+                  out.append("")
+
+          # ---- Checkov image scan ----
+          out.append("## Checkov container image scan\n")
+          checkov = load(R / "checkov-image-report" / "checkov-image-report.json")
+          if checkov is None:
+              out.append("_No Checkov image report found. The project may not have a root Dockerfile, or the scan may not have produced JSON._\\n")
+          else:
+              results = checkov.get("results", {})
+              failed = results.get("failed_checks", []) or []
+              passed = results.get("passed_checks", []) or []
+              out.append(f"- Failed checks: **{len(failed)}**")
+              out.append(f"- Passed checks: **{len(passed)}**\\n")
+              if failed:
+                  out.append("| Check | Resource | Guideline |")
+                  out.append("|---|---|---|")
+                  for item in failed[:MAX_ROWS]:
+                      out.append(f'| `{esc(item.get("check_id", "?"))}` | `{esc(item.get("resource", "?"))}` | {esc(item.get("guideline", ""))} |')
+                  if len(failed) > MAX_ROWS:
+                      out.append(f"\\n_{len(failed) - MAX_ROWS} more not shown. See the checkov-image-report artifact._")
+                  out.append("")
+
+          # ---- Docker Compose lint ----
+          out.append("## Docker Compose security (compose-lint)\n")
+          compose_report = R / "compose-lint-report" / "compose-lint-report.txt"
+          if compose_report.exists():
+              compose_text = compose_report.read_text(errors="replace").strip()
+              if compose_text:
+                  out.append("See the **compose-lint-report** artifact for full findings.\n")
+                  out.append("```text\n" + compose_text[:12000] + "\n```\n")
+              else:
+                  out.append("_The Compose lint report was empty._\n")
+          else:
+              out.append("_No Compose lint report found._\n")
+
+          # ---- ZAP ----
+          out.append("## ZAP\n")
+          zap = load(R / "zap-report" / "zap-report.json")
+          if zap is None:
+              out.append("_No ZAP report found._\n")
+          else:
+              ZRISK = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}
+              alerts = []
+              for label, report in (("Website baseline", zap),):
+                  if report is not None:
+                      for site in report.get("site", []):
+                          for alert in site.get("alerts", []):
+                              alert = dict(alert)
+                              alert["_scan"] = label
+                              alerts.append(alert)
+              alerts.sort(key=lambda a: -int(a.get("riskcode", 0)))
+              zc = {}
+              for a in alerts:
+                  name = ZRISK.get(int(a.get("riskcode", 0)), "?")
+                  zc[name] = zc.get(name, 0) + 1
+              out.append(f"Alerts: **{len(alerts)}** ({counts_line({k.upper(): v for k, v in zc.items()}, [k.upper() for k in ZRISK.values()])})\n")
+              if alerts:
+                  out.append("| Scan | Risk | Alert | Instances | Example URL |")
+                  out.append("|---|---|---|---|---|")
+                  for a in alerts[:MAX_ROWS]:
+                      uri = (a.get("instances") or [{}])[0].get("uri", "")
+                      out.append(f'| {esc(a.get("_scan", "ZAP"))} | {ZRISK.get(int(a.get("riskcode", 0)), "?")} | {esc(a.get("name", "?"))} | {a.get("count", "?")} | `{esc(uri)}` |')
+                  if len(alerts) > MAX_ROWS:
+                      out.append(f"\n_{len(alerts) - MAX_ROWS} more not shown. See the zap-report artifact for the full HTML report._")
+                  out.append("")
+
+          # ---- Gitleaks ----
+          out.append("## Gitleaks\n")
+          gl = needs.get("secrets", {}).get("result", "unknown")
+          if gl == "success":
+              out.append("No secrets detected in the scanned commits.\n")
+          elif gl == "failure":
+              out.append(f"Secrets were detected or the scan failed. Details are in the job log: {run_url}\n")
+          else:
+              out.append(f"Scan result: {gl}.\n")
+
+          text = "\n".join(out) + "\n"
+          pathlib.Path("security-summary.md").write_text(text)
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_file:
+              with open(summary_file, "a") as fh:
+                  fh.write(text)
+          print(text)
+          PY
+
+      - name: Upload security summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-summary
+          path: security-summary.md
+          retention-days: 30
+          if-no-files-found: ignore
