@@ -148,12 +148,12 @@ jobs:
           echo "No blocking Trivy findings."
 
   # ---------------------------------------------------------------
-  # 3. Container image security: Checkov
-  # Builds the project's Dockerfile, then scans the resulting local image.
-  # If no Dockerfile exists, the job succeeds with an explicit skip message.
+  # 3. Dockerfile security: Checkov
+  # Scans Dockerfile configuration without the Checkov paid image-scanning API.
+  # Trivy remains responsible for dependency/filesystem vulnerability scanning.
   # ---------------------------------------------------------------
   checkov-image:
-    name: Container image scan (Checkov)
+    name: Dockerfile configuration scan (Checkov)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -166,12 +166,8 @@ jobs:
             echo "found=true" >> "$GITHUB_OUTPUT"
           else
             echo "found=false" >> "$GITHUB_OUTPUT"
-            echo "No root Dockerfile found; skipping container image scan."
+            echo "No root Dockerfile found; skipping Dockerfile configuration scan."
           fi
-
-      - name: Build local image
-        if: steps.dockerfile.outputs.found == 'true'
-        run: docker build -t local/security-assessment:ci .
 
       - name: Set up Python
         if: steps.dockerfile.outputs.found == 'true'
@@ -183,27 +179,26 @@ jobs:
         if: steps.dockerfile.outputs.found == 'true'
         run: pip install checkov
 
-      - name: Scan built Docker image with Checkov
+      - name: Scan Dockerfile configuration with Checkov
         if: steps.dockerfile.outputs.found == 'true'
         run: |
           set +e
-          checkov --framework sca_image \
-            --docker-image local/security-assessment:ci \
-            --output json --output-file-path console,checkov-image-report.json
+          checkov --framework dockerfile -f Dockerfile \\
+            --output json --output-file-path console,checkov-dockerfile-report.json
           code=$?
           set -e
-          # Fail the job when Checkov reports policy findings or a scan error.
+          # Non-zero means policy findings or a scan error; preserve it for the security gate.
           if [ "$code" -ne 0 ]; then
-            echo "::error::Checkov reported policy findings or failed (exit code $code)"
+            echo "::error::Checkov reported Dockerfile policy findings or a scan error (exit code $code)"
             exit "$code"
           fi
 
-      - name: Upload Checkov image report
+      - name: Upload Checkov Dockerfile report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: checkov-image-report
-          path: checkov-image-report.json
+          name: checkov-dockerfile-report
+          path: checkov-dockerfile-report.json
           retention-days: 30
           if-no-files-found: ignore
 
@@ -440,7 +435,7 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           python3 - <<'PY'
-          import json, os, pathlib
+          import json, os, pathlib, re
 
           R = pathlib.Path("reports")
           needs = json.loads(os.environ["NEEDS"])
@@ -476,7 +471,7 @@ jobs:
           out.append(f'- Trigger: {env["GITHUB_EVENT_NAME"]}')
           out.append(f"- Run: {run_url}\n")
 
-          names = {"sast-semgrep": "SAST (Semgrep)", "sca-trivy": "SCA (Trivy)", "checkov-image": "Container image scan (Checkov)", "compose-lint": "Docker Compose security (compose-lint)", "secrets": "Secret detection (Gitleaks)", "dast-zap": "DAST (ZAP baseline)"}
+          names = {"sast-semgrep": "SAST (Semgrep)", "sca-trivy": "SCA (Trivy)", "checkov-image": "Dockerfile configuration scan (Checkov)", "compose-lint": "Docker Compose security (compose-lint)", "secrets": "Secret detection (Gitleaks)", "dast-zap": "DAST (ZAP baseline)"}
           out.append("## Job results\n")
           out.append("| Check | Result |")
           out.append("|---|---|")
@@ -566,10 +561,10 @@ jobs:
                   out.append("")
 
           # ---- Checkov image scan ----
-          out.append("## Checkov container image scan\n")
-          checkov = load(R / "checkov-image-report" / "checkov-image-report.json")
+          out.append("## Checkov Dockerfile configuration scan\n")
+          checkov = load(R / "checkov-dockerfile-report" / "checkov-dockerfile-report.json")
           if checkov is None:
-              out.append("_No Checkov image report found. The project may not have a root Dockerfile, or the scan may not have produced JSON._\\n")
+              out.append("_No Checkov Dockerfile report found. The project may not have a root Dockerfile, or the scan may not have produced JSON._\\n")
           else:
               results = checkov.get("results", {})
               failed = results.get("failed_checks", []) or []
