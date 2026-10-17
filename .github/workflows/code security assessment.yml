@@ -33,12 +33,12 @@ jobs:
     permissions:
       contents: read
     container:
-      image: semgrep/semgrep:latest # TODO: pin to a version tag or digest
+      image: semgrep/semgrep:latest
     env:
       SEMGREP_SEND_METRICS: "off"
       SEMGREP_ENABLE_VERSION_CHECK: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
         with:
           fetch-depth: 0 # needed for PR baseline diffing
 
@@ -88,7 +88,7 @@ jobs:
 
       - name: Upload Semgrep report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4
         with:
           name: semgrep-report
           path: semgrep.sarif
@@ -104,10 +104,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
 
       - name: Trivy scan (full report, never fails)
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 #v0.36.0
         with:
           scan-type: fs
           scanners: vuln,config
@@ -119,7 +119,7 @@ jobs:
 
       - name: Upload Trivy report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4
         with:
           name: trivy-report
           path: trivy-report.json
@@ -157,7 +157,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
 
       - name: Check for Dockerfile
         id: dockerfile
@@ -171,7 +171,7 @@ jobs:
 
       - name: Set up Python
         if: steps.dockerfile.outputs.found == 'true'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 #v5
         with:
           python-version: "3.12"
 
@@ -202,7 +202,7 @@ jobs:
 
       - name: Upload Checkov Dockerfile report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4
         with:
           name: checkov-dockerfile-report
           path: checkov-out/results_json.json
@@ -220,7 +220,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
 
       - name: Find Compose files
         id: compose-files
@@ -266,7 +266,7 @@ jobs:
 
       - name: Upload Compose lint report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4
         with:
           name: compose-lint-report
           path: compose-lint-report.txt
@@ -284,11 +284,11 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
         with:
           fetch-depth: 0
 
-      - uses: gitleaks/gitleaks-action@v2 # TODO: pin to a commit SHA
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 #v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
@@ -307,7 +307,7 @@ jobs:
     env:
       TARGET_URL: ${{ inputs.target_url || vars.DAST_TARGET_URL }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
 
       - name: Validate target URL
         run: |
@@ -358,7 +358,7 @@ jobs:
 
       - name: Upload ZAP report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4
         with:
           name: zap-report
           path: zap-out/
@@ -431,7 +431,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Download scan reports
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 #v4
         continue-on-error: true
         with:
           pattern: "*-report"
@@ -685,7 +685,7 @@ jobs:
 
       - name: Upload security summary
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4
         with:
           name: security-summary
           path: security-summary.md
