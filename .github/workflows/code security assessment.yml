@@ -564,7 +564,7 @@ jobs:
           out.append("## Checkov Dockerfile configuration scan\n")
           checkov = load(R / "checkov-dockerfile-report" / "checkov-dockerfile-report.json")
           if checkov is None:
-              out.append("_No Checkov Dockerfile report found. The project may not have a root Dockerfile, or the scan may not have produced JSON._\\n")
+              out.append("_No Checkov Dockerfile report found. The project may not have a root Dockerfile, or the scan may not have produced JSON._\n")
           else:
               results = checkov.get("results", {})
               failed = results.get("failed_checks", []) or []
