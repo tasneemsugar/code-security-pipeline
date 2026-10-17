@@ -182,15 +182,22 @@ jobs:
       - name: Scan Dockerfile configuration with Checkov
         if: steps.dockerfile.outputs.found == 'true'
         run: |
-          set +e
+          # --output-file-path is a DIRECTORY; Checkov writes checkov-out/results_json.json.
+          # --soft-fail keeps this step green so the report is always produced;
+          # the next step enforces the gate based on the actual failed-check count.
           checkov --framework dockerfile -f Dockerfile \
-            --output json --output-file-path console,checkov-dockerfile-report.json --soft-fail
-          code=$?
-          set -e
-          # Non-zero means policy findings or a scan error; preserve it for the security gate.
-          if [ "$code" -ne 0 ]; then
-            echo "::error::Checkov reported Dockerfile policy findings or a scan error (exit code $code)"
-            exit "$code"
+            --output cli --output json \
+            --output-file-path checkov-out --soft-fail
+
+      - name: Fail on Checkov findings
+        if: steps.dockerfile.outputs.found == 'true'
+        run: |
+          failed=$(jq '.summary.failed' checkov-out/results_json.json)
+          passed=$(jq '.summary.passed' checkov-out/results_json.json)
+          echo "Checkov: $passed passed, $failed failed"
+          if [ "$failed" -gt 0 ]; then
+            echo "::error::Checkov found $failed failed Dockerfile check(s)"
+            exit 1
           fi
 
       - name: Upload Checkov Dockerfile report
@@ -198,7 +205,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: checkov-dockerfile-report
-          path: checkov-dockerfile-report.json
+          path: checkov-out/results_json.json
           retention-days: 30
           if-no-files-found: ignore
 
@@ -562,7 +569,7 @@ jobs:
 
           # ---- Checkov image scan ----
           out.append("## Checkov Dockerfile configuration scan\n")
-          checkov = load(R / "checkov-dockerfile-report" / "checkov-dockerfile-report.json")
+          checkov = load(R / "checkov-dockerfile-report" / "results_json.json")
           if checkov is None:
               out.append("_No Checkov Dockerfile report found. The project may not have a root Dockerfile, or the scan may not have produced JSON._\n")
           else:
@@ -570,14 +577,14 @@ jobs:
               failed = results.get("failed_checks", []) or []
               passed = results.get("passed_checks", []) or []
               out.append(f"- Failed checks: **{len(failed)}**")
-              out.append(f"- Passed checks: **{len(passed)}**\\n")
+              out.append(f"- Passed checks: **{len(passed)}**\n")
               if failed:
                   out.append("| Check | Resource | Guideline |")
                   out.append("|---|---|---|")
                   for item in failed[:MAX_ROWS]:
                       out.append(f'| `{esc(item.get("check_id", "?"))}` | `{esc(item.get("resource", "?"))}` | {esc(item.get("guideline", ""))} |')
                   if len(failed) > MAX_ROWS:
-                      out.append(f"\\n_{len(failed) - MAX_ROWS} more not shown. See the checkov-image-report artifact._")
+                      out.append(f"\n_{len(failed) - MAX_ROWS} more not shown. See the checkov-dockerfile-report artifact._")
                   out.append("")
 
           # ---- Docker Compose lint ----
