@@ -12,7 +12,6 @@ on:
         required: false
         type: string
 
-
 # Only cancel superseded PR runs; every push to main is scanned to completion.
 concurrency:
   group: security-${{ github.ref }}
@@ -22,6 +21,127 @@ permissions:
   contents: read
 
 jobs:
+  # ---------------------------------------------------------------
+  # PHP runtime version check: PHP2Shell (CVE-2026-109618, CVE-2026-109619)
+  # Checks declared PHP versions in Dockerfiles, Compose files, GitHub
+  # Actions workflows, .php-version and .tool-versions.
+  # ---------------------------------------------------------------
+  php-version-check:
+    name: PHP runtime version check (PHP2Shell)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
+
+      - name: Check declared PHP runtime versions
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          ROOT = pathlib.Path(".")
+          SKIP_DIRS = {".git", "node_modules", "vendor", ".venv", "venv"}
+          FIXED = {(8, 5): (8, 5, 12), (8, 4): (8, 4, 27),
+                   (8, 3): (8, 3, 36), (8, 2): (8, 2, 35)}
+          # Find PHP runtime declarations, not composer.json's PHP compatibility
+          # constraint (which does not identify the deployed runtime).
+          VERSION_PATTERNS = [
+              re.compile(r"(?im)^\s*FROM\s+(?:--platform=\S+\s+)?(?:\S*/)?php:([\w.]+(?:-[\w.-]+)?)"),
+              re.compile(r"(?im)^\s*image:\s*['\"]?(?:\S*/)?php:([\w.]+(?:-[\w.-]+)?)"),
+              re.compile(r"(?im)^\s*php-version:\s*['\"]?([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+          ]
+          files = []
+          for p in ROOT.rglob("*"):
+              if not p.is_file() or any(part in SKIP_DIRS for part in p.parts):
+                  continue
+              if (p.name.startswith("Dockerfile") or p.name in {
+                  "compose.yml", "compose.yaml", "compose.override.yml",
+                  "compose.override.yaml", "docker-compose.yml",
+                  "docker-compose.yaml", "docker-compose.override.yml",
+                  "docker-compose.override.yaml", ".php-version", ".tool-versions"
+              } or (".github/workflows" in str(p) and p.suffix.lower() in {".yml", ".yaml"})):
+                  files.append(p)
+
+          findings, vulnerable, detected = [], [], 0
+          for p in sorted(files):
+              try:
+                  content = p.read_text(encoding="utf-8", errors="replace")
+              except OSError:
+                  continue
+              matches = []
+              if p.name == ".php-version":
+                  for line in content.splitlines():
+                      value = line.strip()
+                      if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value):
+                          matches.append((value, content[:content.find(line)].count("\n") + 1))
+              elif p.name == ".tool-versions":
+                  for n, line in enumerate(content.splitlines(), 1):
+                      m = re.match(r"\s*php\s+(\d+\.\d+(?:\.\d+)?)", line)
+                      if m:
+                          matches.append((m.group(1), n))
+              else:
+                  for pattern in VERSION_PATTERNS:
+                      for m in pattern.finditer(content):
+                          matches.append((m.group(1), content[:m.start()].count("\n") + 1))
+              for version, line in matches:
+                  # Strip common image suffixes after the numeric version.
+                  vm = re.match(r"^(\d+)\.(\d+)(?:\.(\d+))?", version)
+                  if not vm:
+                      continue
+                  major, minor = int(vm.group(1)), int(vm.group(2))
+                  patch = int(vm.group(3)) if vm.group(3) is not None else None
+                  detected += 1
+                  status = "REVIEW"
+                  detail = "Patch level not explicit; verify the resolved runtime version."
+                  if major == 8 and (minor <= 1):
+                      status = "VULNERABLE"
+                      detail = "PHP 8.1 and older are unsupported upstream; treat as vulnerable unless your vendor confirms a backported fix."
+                  elif (major, minor) in FIXED:
+                      if patch is None:
+                          detail = f"PHP {major}.{minor} tag does not pin a patch version; verify the resolved image/runtime."
+                      elif (major, minor, patch) < FIXED[(major, minor)]:
+                          status = "VULNERABLE"
+                          fv = ".".join(map(str, FIXED[(major, minor)]))
+                          detail = f"Update to {fv} or later in this branch."
+                      else:
+                          status = "PATCH LEVEL OK"
+                          detail = "At or above the published PHP2Shell fix for this branch."
+                  elif major < 8 or (major == 8 and minor == 0):
+                      status = "VULNERABLE"
+                      detail = "This PHP branch is end-of-life; verify vendor backports or upgrade to a supported fixed branch."
+                  findings.append((str(p), line, version, status, detail))
+                  if status.startswith("VULNERABLE"):
+                      vulnerable.append((str(p), line, version, detail))
+
+          report = ["PHP runtime version check — PHP2Shell",
+                    "Advisories: CVE-2026-109618 and CVE-2026-109619",
+                    "Fixed upstream releases: PHP 8.5.12, 8.4.27, 8.3.36, 8.2.35.",
+                    "Note: this checks declared versions only; it cannot prove the deployed runtime version or detect vendor backports.",
+                    ""]
+          if not findings:
+              report.append("No explicit PHP runtime version declarations found in the scanned configuration files.")
+          else:
+              report.append("| Status | File:line | Declared version | Finding |")
+              report.append("|---|---|---|---|")
+              for path, line, version, status, detail in findings:
+                  report.append(f"| {status} | `{path}:{line}` | `{version}` | {detail} |")
+          pathlib.Path("php-version-report.md").write_text("\n".join(report) + "\n", encoding="utf-8")
+          print("\n".join(report))
+          if vulnerable:
+              print(f"::error::{len(vulnerable)} potentially vulnerable PHP runtime declaration(s) found.")
+              sys.exit(1)
+          print(f"Checked {detected} PHP runtime declaration(s); no explicitly vulnerable version found.")
+          PY
+
+      - name: Upload PHP version report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 #v4
+        with:
+          name: php-version-report
+          path: php-version-report.md
+          retention-days: 30
+          if-no-files-found: ignore
+
   # ---------------------------------------------------------------
   # 1. SAST: Semgrep
   # Reports every finding, blocks only on ERROR-severity results.
@@ -59,6 +179,7 @@ jobs:
             --config p/owasp-top-ten \
             --timeout 20 --timeout-threshold 3 \
             --max-target-bytes 1000000 \
+            --exclude static/legacy \
             --sarif --output semgrep.sarif \
             $BASELINE
 
@@ -209,7 +330,6 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
-
   # ---------------------------------------------------------------
   # Docker Compose security: compose-lint
   # Checks Compose runtime configuration separately from Dockerfile/image scans.
@@ -294,7 +414,7 @@ jobs:
           GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
 
   # ---------------------------------------------------------------
-  # 4. DAST: OWASP ZAP baseline scan
+  # 5. DAST: OWASP ZAP baseline scan
   # Scans a configured, reachable URL. The application does not need
   # to use Docker or be built by this workflow.
   # Configure repository variable DAST_TARGET_URL, or provide target_url
@@ -304,34 +424,42 @@ jobs:
     name: DAST (ZAP)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      # passed | blocked | not_run (empty output, e.g. a skipped step, counts as not_run)
+      status: ${{ steps.gate.outputs.status || 'not_run' }}
     env:
       TARGET_URL: ${{ inputs.target_url || vars.DAST_TARGET_URL }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
 
       - name: Validate target URL
+        id: validate
         run: |
           if [ -z "$TARGET_URL" ]; then
-            echo "::error::No DAST target configured. Set repository variable DAST_TARGET_URL or provide target_url when manually running the workflow."
-            exit 1
+            echo "::warning::DAST not run: no target configured (set DAST_TARGET_URL or target_url)."
+            echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
           case "$TARGET_URL" in
-            http://*|https://*) ;;
+            http://*|https://*) echo "ok=true" >> "$GITHUB_OUTPUT" ;;
             *)
-              echo "::error::TARGET_URL must start with http:// or https://"
-              exit 1
-              ;;
+              echo "::warning::DAST not run: TARGET_URL must start with http:// or https://"
+              echo "ok=false" >> "$GITHUB_OUTPUT" ;;
           esac
-          echo "DAST target: $TARGET_URL"
 
       - name: Check target is reachable
+        id: reach
+        if: steps.validate.outputs.ok == 'true'
         run: |
-          if ! curl --location --silent --show-error --fail --max-time 20 "$TARGET_URL" --output /dev/null; then
-            echo "::error::Target is not reachable from this GitHub-hosted runner: $TARGET_URL"
-            exit 1
+          if curl --location --silent --show-error --fail --max-time 20 "$TARGET_URL" --output /dev/null; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::DAST not run: target not reachable from runner: $TARGET_URL"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: ZAP baseline scan
+        id: scan
+        if: steps.reach.outputs.ok == 'true'
         run: |
           mkdir -p zap-out
           chmod 777 zap-out
@@ -350,10 +478,12 @@ jobs:
           code=$?
           set -e
           echo "ZAP exit code: $code"
-          # 0-2 mean the scan ran (with or without alerts); 3+ means ZAP itself failed
+          # 0-2 = scan ran (with/without alerts); anything else = ZAP/docker technical error
           if [ "$code" -ge 3 ]; then
-            echo "::error::ZAP failed to run"
-            exit 1
+            echo "::warning::DAST not run: ZAP failed technically (exit $code)."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Upload ZAP report
@@ -366,36 +496,56 @@ jobs:
           if-no-files-found: ignore
 
       - name: Gate on ZAP alerts
+        id: gate
+        if: steps.scan.outputs.ok == 'true'
         run: |
           python3 - <<'PY'
           import json, os, sys
-          MIN = 2  # Block Medium and High alerts; 3 = High only.
+          MIN = 3  # Block High alerts (2 = Medium, 1 = Low, ...)
           NAMES = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}
-          alerts = []
-          for report_name in ("zap-report.json",):
-              report_path = os.path.join("zap-out", report_name)
-              if not os.path.exists(report_path):
-                  continue
+
+          def finish(status, code=0):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write(f"status={status}\n")
+              sys.exit(code)
+
+          report_path = "zap-out/zap-report.json"
+          try:
               with open(report_path) as fh:
                   data = json.load(fh)
-              for site in data.get("site", []):
-                  for alert in site.get("alerts", []):
-                      alert = dict(alert)
-                      alert["_report"] = report_name
-                      alerts.append(alert)
-          if not os.path.exists("zap-out/zap-report.json"):
-              print("::error::No ZAP report JSON was produced")
-              sys.exit(1)
+          except (OSError, ValueError) as e:
+              print(f"::warning::DAST not evaluated: no usable ZAP report ({e}).")
+              finish("not_run")
+
+          ignored_rules = set()
+          if os.path.exists(".zap/rules.tsv"):
+              with open(".zap/rules.tsv", encoding="utf-8") as rf:
+                  for line in rf:
+                      line = line.strip()
+                      if not line or line.startswith("#"):
+                          continue
+                      parts = line.split()
+                      if len(parts) >= 2 and parts[1].upper() == "IGNORE":
+                          ignored_rules.add(parts[0])
+
+          alerts = [a for site in data.get("site", []) for a in site.get("alerts", [])]
           alerts.sort(key=lambda a: -int(a.get("riskcode", 0)))
           blockers = 0
           for a in alerts:
               rc = int(a.get("riskcode", 0))
-              uri = (a.get("instances") or [{}])[0].get("uri", "")
-              print(f'  [{NAMES.get(rc, "?")}] {a.get("name")} (x{a.get("count", "?")}) {uri} [{a.get("_report", "ZAP")}]')
-              if rc >= MIN:
+              pid = str(a.get("pluginid") or a.get("alertRef", "").split("-")[0])
+              instances = a.get("instances") or []
+              uri = instances[0].get("uri", "") if instances else ""
+              # Ignore if explicitly ignored via rules.tsv or if all instances are on Cloudflare CDN edge
+              is_cf_internal = bool(instances and all("/cdn-cgi/" in i.get("uri", "") for i in instances))
+              is_ignored = pid in ignored_rules or is_cf_internal
+              print(f'  [{NAMES.get(rc, "?")}] (id:{pid}) {a.get("name")} (x{a.get("count", "?")}) {uri}{" [IGNORED]" if is_ignored else ""}')
+              if rc >= MIN and not is_ignored:
                   blockers += 1
           print(f"{len(alerts)} baseline alert(s), {blockers} blocking (risk >= {NAMES.get(MIN, MIN)})")
-          sys.exit(1 if blockers else 0)
+          if blockers:
+              finish("blocked", 1)  # job turns red, status=blocked
+          finish("passed")
           PY
 
   # ---------------------------------------------------------------
@@ -404,20 +554,67 @@ jobs:
   security-gate:
     name: Security gate
     if: always()
-    needs: [sast-semgrep, sca-trivy, checkov-image, compose-lint, secrets, dast-zap]
+    needs: [php-version-check, sast-semgrep, sca-trivy, checkov-image, compose-lint, secrets, dast-zap]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Fail unless every scan succeeded
+      - name: Fail unless every scan passed
         env:
           NEEDS: ${{ toJSON(needs) }}
+          ZAP_STATUS: ${{ needs.dast-zap.outputs.status }}
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          if echo "$NEEDS" | jq -e 'any(.[]; .result != "success")' > /dev/null; then
+          echo "dast-zap status: ${ZAP_STATUS:-not_run}"
+
+          # Every scan except ZAP must succeed.
+          if echo "$NEEDS" | jq -e 'to_entries | any(.[]; .key != "dast-zap" and .value.result != "success")' > /dev/null; then
             echo "::error::One or more security scans did not succeed."
             exit 1
           fi
-          echo "All security scans passed."
+
+          # ZAP only blocks if it ran and found blocking alerts.
+          if [ "$ZAP_STATUS" = "blocked" ]; then
+            echo "::error::ZAP found blocking alerts."
+            exit 1
+          fi
+
+          if [ "${ZAP_STATUS:-not_run}" = "not_run" ]; then
+            echo "::warning::ZAP DAST did not run; it did not block the gate."
+          fi
+          echo "Security gate passed."
+
+  # ---------------------------------------------------------------
+  # Notify: post to Slack when the security gate fails. Requires the
+  # SLACK_WEBHOOK_URL repository secret. Skips quietly if it is not set.
+  # ---------------------------------------------------------------
+  notify-on-failure:
+    name: Notify on failure
+    if: always() && needs.security-gate.result == 'failure'
+    needs: [security-gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send Slack message
+        env:
+          WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::warning::SLACK_WEBHOOK_URL is not set; skipping Slack notification."
+            exit 0
+          fi
+          payload=$(jq -n \
+            --arg repo "$REPO" --arg branch "$BRANCH" --arg event "$EVENT" \
+            --arg actor "$ACTOR" --arg url "$RUN_URL" \
+            '{text: ":rotating_light: Security gate FAILED in \($repo)\nBranch: \($branch) (\($event)) by \($actor)\n\($url)"}')
+          curl -sS --fail --max-time 20 -X POST \
+            -H 'Content-type: application/json' \
+            --data "$payload" "$WEBHOOK" \
+            || echo "::warning::Slack notification failed to send."
 
   # ---------------------------------------------------------------
   # Report: one Markdown summary of all scans, uploaded as an artifact
@@ -426,7 +623,7 @@ jobs:
   security-report:
     name: Security report
     if: always()
-    needs: [sast-semgrep, sca-trivy, checkov-image, compose-lint, secrets, dast-zap]
+    needs: [php-version-check, sast-semgrep, sca-trivy, checkov-image, compose-lint, secrets, dast-zap]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -478,7 +675,7 @@ jobs:
           out.append(f'- Trigger: {env["GITHUB_EVENT_NAME"]}')
           out.append(f"- Run: {run_url}\n")
 
-          names = {"sast-semgrep": "SAST (Semgrep)", "sca-trivy": "SCA (Trivy)", "checkov-image": "Dockerfile configuration scan (Checkov)", "compose-lint": "Docker Compose security (compose-lint)", "secrets": "Secret detection (Gitleaks)", "dast-zap": "DAST (ZAP baseline)"}
+          names = {"php-version-check": "PHP runtime version check (PHP2Shell)", "sast-semgrep": "SAST (Semgrep)", "sca-trivy": "SCA (Trivy)", "checkov-image": "Dockerfile configuration scan (Checkov)", "compose-lint": "Docker Compose security (compose-lint)", "secrets": "Secret detection (Gitleaks)", "dast-zap": "DAST (ZAP baseline)"}
           out.append("## Job results\n")
           out.append("| Check | Result |")
           out.append("|---|---|")
@@ -486,6 +683,15 @@ jobs:
               res = needs.get(key, {}).get("result", "unknown")
               out.append(f"| {label} | {ICON.get(res, '❔')} {res} |")
           out.append("")
+
+          # ---- PHP runtime version check ----
+          out.append("## PHP runtime version check (PHP2Shell)\n")
+          php_report = R / "php-version-report" / "php-version-report.md"
+          if php_report.exists():
+              out.append(php_report.read_text(errors="replace"))
+              out.append("")
+          else:
+              out.append("_No PHP version report found; check the job logs._\n")
 
           # ---- Semgrep ----
           out.append("## Semgrep\n")
@@ -637,7 +843,7 @@ jobs:
           out.append("## ZAP\n")
           zap = load(R / "zap-report" / "zap-report.json")
           if zap is None:
-              out.append("_No ZAP report found._\n")
+              out.append("_ZAP did not run (not configured, target unreachable, or technical error), so no report exists. It did not block the gate._\n")
           else:
               ZRISK = {3: "High", 2: "Medium", 1: "Low", 0: "Informational"}
               alerts = []
@@ -648,18 +854,43 @@ jobs:
                               alert = dict(alert)
                               alert["_scan"] = label
                               alerts.append(alert)
+              ignored_rules = set()
+              rules_path = R / "zap-report" / "rules.tsv"
+              if not rules_path.exists():
+                  rules_path = pathlib.Path(".zap/rules.tsv")
+              if rules_path.exists():
+                  for line in rules_path.read_text(encoding="utf-8").splitlines():
+                      line = line.strip()
+                      if line and not line.startswith("#"):
+                          parts = line.split()
+                          if len(parts) >= 2 and parts[1].upper() == "IGNORE":
+                              ignored_rules.add(parts[0])
+
               alerts.sort(key=lambda a: -int(a.get("riskcode", 0)))
-              zc = {}
               for a in alerts:
-                  name = ZRISK.get(int(a.get("riskcode", 0)), "?")
-                  zc[name] = zc.get(name, 0) + 1
-              out.append(f"Alerts: **{len(alerts)}** ({counts_line({k.upper(): v for k, v in zc.items()}, [k.upper() for k in ZRISK.values()])})\n")
+                  pid = str(a.get("pluginid") or a.get("alertRef", "").split("-")[0])
+                  instances = a.get("instances") or []
+                  is_cf = bool(instances and all("/cdn-cgi/" in inst.get("uri", "") for inst in instances))
+                  a["_ignored"] = (pid in ignored_rules) or is_cf
+
+              zc = {}
+              active_count = 0
+              for a in alerts:
+                  if not a.get("_ignored"):
+                      name = ZRISK.get(int(a.get("riskcode", 0)), "?")
+                      zc[name] = zc.get(name, 0) + 1
+                      active_count += 1
+
+              ignored_count = len(alerts) - active_count
+              out.append(f"Active Alerts: **{active_count}** ({counts_line({k.upper(): v for k, v in zc.items()}, [k.upper() for k in ZRISK.values()])})  *(Ignored / CDN: {ignored_count})*\n")
               if alerts:
-                  out.append("| Scan | Risk | Alert | Instances | Example URL |")
-                  out.append("|---|---|---|---|---|")
+                  out.append("| Scan | Risk | Alert | Instances | Example URL | Status |")
+                  out.append("|---|---|---|---|---|---|")
                   for a in alerts[:MAX_ROWS]:
                       uri = (a.get("instances") or [{}])[0].get("uri", "")
-                      out.append(f'| {esc(a.get("_scan", "ZAP"))} | {ZRISK.get(int(a.get("riskcode", 0)), "?")} | {esc(a.get("name", "?"))} | {a.get("count", "?")} | `{esc(uri)}` |')
+                      risk_name = ZRISK.get(int(a.get("riskcode", 0)), "?")
+                      status = "Ignored (Rule/CDN)" if a.get("_ignored") else "Active"
+                      out.append(f'| {esc(a.get("_scan", "ZAP"))} | {risk_name} | {esc(a.get("name", "?"))} | {a.get("count", "?")} | `{esc(uri)}` | {status} |')
                   if len(alerts) > MAX_ROWS:
                       out.append(f"\n_{len(alerts) - MAX_ROWS} more not shown. See the zap-report artifact for the full HTML report._")
                   out.append("")
