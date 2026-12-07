@@ -13,6 +13,10 @@ on:
         type: string
 
 # Only cancel superseded PR runs; every push to main is scanned to completion.
+# superseded=replaced
+# When you push a new commit to the PR branch, CI starts a fresh run for the latest code. 
+# Any earlier run for the same PR that is still going (or queued) is now testing outdated code,
+# so it is "superseded" by the newer run.
 concurrency:
   group: security-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -144,6 +148,7 @@ jobs:
 
   # ---------------------------------------------------------------
   # 1. SAST: Semgrep
+  # Static App Testing, find insecure coding patterns in source code.
   # Reports every finding, blocks only on ERROR-severity results.
   # ---------------------------------------------------------------
   sast-semgrep:
@@ -153,14 +158,17 @@ jobs:
     permissions:
       contents: read
     container:
-      image: semgrep/semgrep:latest
+      image: semgrep/semgrep@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 #v1.188.0
     env:
       SEMGREP_SEND_METRICS: "off"
       SEMGREP_ENABLE_VERSION_CHECK: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
         with:
-          fetch-depth: 0 # needed for PR baseline diffing
+          # Semgrep's diff-aware scanning on a PR works by 
+          # comparing your PR branch against the base branch (e.g. main)
+          # and reporting only the findings you introduced.
+          fetch-depth: 0 # needed for PR baseline diffing, means fetch everything: all branches, all tags, and the full commit history.
 
       - name: Mark workspace safe for git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -218,7 +226,12 @@ jobs:
 
   # ---------------------------------------------------------------
   # 2. SCA + IaC config: Trivy
-  # One scan produces the full report; the gate step filters it.
+  # Software composition analysis
+  # scanning the third-party and open-source components your project depends on, finds:
+  # Known vulnerabilities (CVEs) in those dependencies
+  # License issues, such as a dependency with a license your company can't use
+  # Outdated or unmaintained packages
+  # checks IaC and config files (Dockerfiles, Terraform, Kubernetes manifests) for insecure settings
   # ---------------------------------------------------------------
   sca-trivy:
     name: SCA (Trivy)
@@ -227,7 +240,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 #v4
 
-      - name: Trivy scan (full report, never fails)
+      - name: Trivy scan 
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 #v0.36.0
         with:
           scan-type: fs
@@ -584,12 +597,12 @@ jobs:
           echo "Security gate passed."
 
   # ---------------------------------------------------------------
-  # Notify: post to Slack when the security gate fails. Requires the
+  # : post to Slack when the security gate fails. Requires the
   # SLACK_WEBHOOK_URL repository secret. Skips quietly if it is not set.
   # ---------------------------------------------------------------
   notify-on-failure:
     name: Notify on failure
-    if: always() && needs.security-gate.result == 'failure'
+    if: always() && needs.security-gate.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [security-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -693,40 +706,223 @@ jobs:
           else:
               out.append("_No PHP version report found; check the job logs._\n")
 
+          
+          
           # ---- Semgrep ----
           out.append("## Semgrep\n")
           sarif = load(R / "semgrep-report" / "semgrep.sarif")
+
           if sarif is None:
               out.append("_No Semgrep report found._\n")
           else:
               findings = []
+
+              def sarif_text(value):
+                  """Extract text or Markdown from a SARIF message/description."""
+                  if isinstance(value, dict):
+                      return value.get("markdown") or value.get("text") or ""
+                  return str(value or "")
+
+              def clean(value, limit=3000):
+                  """Normalize text while preserving Markdown formatting."""
+                  value = str(value or "").strip()
+                  value = re.sub(r"\n{3,}", "\n\n", value)
+                  return value[:limit]
+
+              # Extract findings and their associated rule metadata
               for run in sarif.get("runs", []):
-                  rules = run["tool"]["driver"].get("rules", [])
-                  by_id = {r["id"]: r for r in rules}
+                  driver = run.get("tool", {}).get("driver", {})
+                  rules = driver.get("rules", [])
+                  by_id = {r.get("id"): r for r in rules}
+
                   for res in run.get("results", []):
                       idx = res.get("ruleIndex")
-                      rule = rules[idx] if isinstance(idx, int) and idx < len(rules) else by_id.get(res.get("ruleId"), {})
-                      level = res.get("level") or rule.get("defaultConfiguration", {}).get("level") or "none"
-                      loc = res["locations"][0]["physicalLocation"]
-                      findings.append((
-                          level,
-                          res.get("ruleId", "?"),
-                          loc["artifactLocation"]["uri"],
-                          loc.get("region", {}).get("startLine", "?"),
-                      ))
-              findings.sort(key=lambda f: LEVELS.index(f[0]) if f[0] in LEVELS else 99)
+
+                      rule = (
+                          rules[idx]
+                          if isinstance(idx, int) and 0 <= idx < len(rules)
+                          else by_id.get(res.get("ruleId"), {})
+                      )
+
+                      level = (
+                          res.get("level")
+                          or rule.get("defaultConfiguration", {}).get("level")
+                          or "none"
+                      )
+
+                      locations = res.get("locations", [])
+                      if not locations:
+                          continue
+
+                      physical = (
+                          locations[0].get("physicalLocation", {})
+                      )
+                      artifact = physical.get("artifactLocation", {})
+                      region = physical.get("region", {})
+
+                      rule_id = res.get("ruleId", "?")
+                      properties = rule.get("properties", {})
+                      help_data = rule.get("help", {})
+
+                      findings.append({
+                          "level": level,
+                          "rule_id": rule_id,
+                          "rule": rule_id.split(".")[-1],
+                          "file": artifact.get("uri", "?"),
+                          "line": region.get("startLine", "?"),
+                          "message": clean(
+                              sarif_text(res.get("message", {}))
+                          ),
+                          "description": clean(
+                              sarif_text(rule.get("fullDescription"))
+                              or sarif_text(rule.get("shortDescription"))
+                          ),
+                          "remediation": clean(
+                              sarif_text(help_data)
+                          ),
+                          "reference": rule.get("helpUri", ""),
+                          "security_severity": properties.get(
+                              "security-severity", ""
+                          ),
+                      })
+
+              # Count individual findings by severity.
+              # This preserves the original finding totals and security gate reporting.
+              findings.sort(
+                  key=lambda f: (
+                      LEVELS.index(f["level"])
+                      if f["level"] in LEVELS else 99
+                  )
+              )
+
               by_level = {}
               for f in findings:
-                  by_level[f[0]] = by_level.get(f[0], 0) + 1
-              out.append(f"Findings: **{len(findings)}** ({counts_line(by_level, LEVELS)}). Blocking (error): **{by_level.get('error', 0)}**\n")
+                  by_level[f["level"]] = (
+                      by_level.get(f["level"], 0) + 1
+                  )
+
+              out.append(
+                  f"Findings: **{len(findings)}** "
+                  f"({counts_line(by_level, LEVELS)}). "
+                  f"Blocking (error): **{by_level.get('error', 0)}**\n"
+              )
+
               if findings:
-                  out.append("| Level | Rule | Location |")
-                  out.append("|---|---|---|")
-                  for level, rule_id, uri, line in findings[:MAX_ROWS]:
-                      out.append(f"| {level} | `{esc(rule_id.split('.')[-1])}` | `{esc(uri)}:{line}` |")
-                  if len(findings) > MAX_ROWS:
-                      out.append(f"\n_{len(findings) - MAX_ROWS} more not shown. See the semgrep-report artifact._")
+                  # Group findings by severity and full rule ID.
+                  # This prevents different rules with similar short names
+                  # from being accidentally merged.
+                  grouped = {}
+
+                  for f in findings:
+                      key = (f["level"], f["rule_id"])
+
+                      if key not in grouped:
+                          grouped[key] = {
+                              "level": f["level"],
+                              "rule_id": f["rule_id"],
+                              "rule": f["rule"],
+                              "description": f["description"],
+                              "remediation": f["remediation"],
+                              "reference": f["reference"],
+                              "security_severity": f["security_severity"],
+                              "occurrences": [],
+                          }
+
+                      # Keep each occurrence's location and specific message.
+                      grouped[key]["occurrences"].append({
+                          "location": f'{f["file"]}:{f["line"]}',
+                          "message": f["message"],
+                      })
+
+                  # Sort groups by severity, then rule name.
+                  grouped_findings = sorted(
+                      grouped.values(),
+                      key=lambda f: (
+                          LEVELS.index(f["level"])
+                          if f["level"] in LEVELS else 99,
+                          f["rule"]
+                      )
+                  )
+
+                  # Display one section per rule.
+                  for i, f in enumerate(
+                      grouped_findings[:MAX_ROWS], 1
+                  ):
+                      occurrences = f["occurrences"]
+
+                      out.append(
+                          f'### {i}. {esc(f["rule"])} '
+                          f'({len(occurrences)} occurrences)\n'
+                      )
+
+                      out.append(
+                          f'**Level:** {f["level"]}\n'
+                      )
+
+                      if f["security_severity"]:
+                          out.append(
+                              f'**Security severity score:** '
+                              f'{esc(f["security_severity"])}\n'
+                          )
+
+                      # Display locations and finding-specific messages.
+                      out.append("**Locations and detections:**\n")
+
+                      for occurrence in occurrences[:15]:
+                          location = esc(occurrence["location"])
+                          message = occurrence["message"]
+
+                          if message:
+                              out.append(
+                                  f'- `{location}` — '
+                                  f'{esc(message)}\n'
+                              )
+                          else:
+                              out.append(f'- `{location}`\n')
+
+                      if len(occurrences) > 15:
+                          out.append(
+                              f'- _{len(occurrences) - 15} '
+                              'additional occurrences not shown._\n'
+                          )
+
+                      # Rule-level explanation, displayed once per group.
+                      if f["description"]:
+                          out.append(
+                              f'\n**Explanation:**\n\n'
+                              f'{f["description"]}\n'
+                          )
+
+                      # Rule-level remediation guidance, displayed once.
+                      if f["remediation"]:
+                          out.append(
+                              f'\n**Recommended remediation:**\n\n'
+                              f'{f["remediation"]}\n'
+                          )
+                      else:
+                          out.append(
+                              '\n_No remediation guidance was included '
+                              'in the SARIF metadata. Review the rule '
+                              'documentation and source code._\n'
+                          )
+
+                      if f["reference"]:
+                          out.append(
+                              f'\n**Reference:** {f["reference"]}\n'
+                          )
+
+                      out.append("---\n")
+
+                  if len(grouped_findings) > MAX_ROWS:
+                      out.append(
+                          f'_{len(grouped_findings) - MAX_ROWS} '
+                          'additional rule groups omitted. '
+                          'See the semgrep-report artifact._\n'
+                      )
+
                   out.append("")
+
+
 
           # ---- Trivy ----
           out.append("## Trivy\n")
