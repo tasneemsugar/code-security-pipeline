@@ -728,7 +728,11 @@ jobs:
                   value = str(value or "").strip()
                   value = re.sub(r"\n{3,}", "\n\n", value)
                   return value[:limit]
-
+              
+              def norm(value):
+                  """Collapse whitespace and lowercase text so two strings can be compared fairly."""
+                  return " ".join(str(value or "").split()).lower()
+             
               # Extract findings and their associated rule metadata
               for run in sarif.get("runs", []):
                   driver = run.get("tool", {}).get("driver", {})
@@ -886,20 +890,24 @@ jobs:
                               'additional occurrences not shown._\n'
                           )
 
-                      # Rule-level explanation, displayed once per group.
-                      if f["description"]:
+                      # Texts already shown for this rule. Anything identical to one of them is skipped.
+                      seen = {norm(o["message"]) for o in occurrences if o["message"]}
+
+                      # Explanation: show only if it differs from the per-location message.
+                      if f["description"] and norm(f["description"]) not in seen:
                           out.append(
                               f'\n**Explanation:**\n\n'
                               f'{f["description"]}\n'
                           )
+                          seen.add(norm(f["description"]))
 
-                      # Rule-level remediation guidance, displayed once.
-                      if f["remediation"]:
+                      # Remediation: show only if it differs from everything shown so far.
+                      if f["remediation"] and norm(f["remediation"]) not in seen:
                           out.append(
                               f'\n**Recommended remediation:**\n\n'
                               f'{f["remediation"]}\n'
                           )
-                      else:
+                      elif not f["remediation"]:
                           out.append(
                               '\n_No remediation guidance was included '
                               'in the SARIF metadata. Review the rule '
