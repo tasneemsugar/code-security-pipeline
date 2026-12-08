@@ -934,7 +934,8 @@ jobs:
                                     v.get("FixedVersion") or "", target))
                   for m in res.get("Misconfigurations") or []:
                       if m.get("Status") == "FAIL":
-                          misconf.append((m.get("Severity", "UNKNOWN"), m.get("ID", "?"), m.get("Title", ""), target))
+                         misconf.append((m.get("Severity", "UNKNOWN"), m.get("ID", "?"), m.get("Title", ""), target,
+                                         m.get("Resolution", ""), m.get("PrimaryURL", "")))
               vc, mc = {}, {}
               for v in vulns:
                   vc[v[0]] = vc.get(v[0], 0) + 1
@@ -956,13 +957,13 @@ jobs:
                       out.append(f"\n_{len(vulns) - MAX_ROWS} more not shown. See the trivy-report artifact._")
                   out.append("")
               if misconf:
-                  out.append("### Misconfigurations\n")
-                  out.append("| Severity | ID | Title | File |")
-                  out.append("|---|---|---|---|")
+                  out.append("| Severity | ID | Title | How to fix | File |")
+                  out.append("|---|---|---|---|---|")
                   misconf.sort(key=lambda m: SEVS.index(m[0]) if m[0] in SEVS else 99)
-                  for sev, mid, title, target in misconf[:MAX_ROWS]:
-                      out.append(f"| {sev} | {esc(mid)} | {esc(title)} | `{esc(target)}` |")
-                  out.append("")
+                  for sev, mid, title, target, resolution, url in misconf[:MAX_ROWS]:
+                      fix = " ".join(resolution.split()) or "-"
+                      id_cell = f"[{esc(mid)}]({url})" if url else esc(mid)
+                      out.append(f"| {sev} | {id_cell} | {esc(title)} | {esc(fix)} | `{esc(target)}` |")
 
           # ---- Checkov image scan ----
           out.append("## Checkov Dockerfile configuration scan\n")
