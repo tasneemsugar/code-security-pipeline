@@ -900,20 +900,7 @@ jobs:
                               f'{f["description"]}\n'
                           )
                           seen.add(norm(f["description"]))
-
-                      # Remediation: show only if it differs from everything shown so far.
-                      if f["remediation"] and norm(f["remediation"]) not in seen:
-                          out.append(
-                              f'\n**Recommended remediation:**\n\n'
-                              f'{f["remediation"]}\n'
-                          )
-                      elif not f["remediation"]:
-                          out.append(
-                              '\n_No remediation guidance was included '
-                              'in the SARIF metadata. Review the rule '
-                              'documentation and source code._\n'
-                          )
-
+                     
                       if f["reference"]:
                           out.append(
                               f'\n**Reference:** {f["reference"]}\n'
