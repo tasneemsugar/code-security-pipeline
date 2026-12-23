@@ -1,6 +1,6 @@
 # Security Pipeline Demo
 
-A deliberately small Flask website for trying the team's GitHub Actions security workflow. It has no database, authentication, payment processing, or real customer data.
+A deliberately small Flask website for trying GitHub Actions security workflow. It has no database, authentication, payment processing, or real customer data.
 
 ## Run locally with Docker
 
@@ -36,7 +36,7 @@ python app.py
 3. Set repository variable `DAST_TARGET_URL` to a publicly reachable URL for this demo, or supply `target_url` when manually dispatching the workflow.
 4. Run the workflow and inspect each job's logs and artifacts.
 
-**Important:** `localhost` on a GitHub-hosted runner refers to the runner itself, not your computer. For ZAP, deploy this demo to a temporary test host you control, or run the workflow with a self-hosted runner that can reach your local test service. Do not expose this training app to the public internet longer than necessary.
+**Important:** `localhost` on a GitHub-hosted runner refers to the runner itself, not your computer. For ZAP, deploy this demo to a temporary test host you control, or run the workflow with a self-hosted runner that can reach your local test service.
 
 ## Expected training observations
 
@@ -46,4 +46,3 @@ python app.py
 - **Trivy:** checks the base image and installed OS/Python packages for known vulnerabilities; results can change over time.
 - **Gitleaks:** there is no real credential committed. It may report no findings, which is expected.
 
-This is a scanner-training sample, not a production-ready application. It intentionally omits several production hardening controls. Do not add real credentials or customer data.
